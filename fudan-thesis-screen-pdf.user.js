@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         复旦论文阅读器 · 截图保存 PDF
 // @namespace    local.fudan.thesis.screen-pdf
-// @version      1.2.0
-// @description  用 Chrome 当前标签页截图保存已正常显示的页面，保留页面水印。
+// @version      1.3.0
+// @description  用 Chrome 当前标签页逐页截图，保留水印，支持分批暂存和续截，截完后一次下载 PDF。
 // @match        https://drm.fudan.edu.cn/read/pdfindex*
 // @match        https://webvpn.fudan.edu.cn/https/*/pdfindex*
 // @updateURL    https://raw.githubusercontent.com/jacywallny/fudan-thesis-screen-pdf/main/fudan-thesis-screen-pdf.user.js
@@ -32,9 +32,10 @@
   dialog.id = "fd-screen-pdf-form";
   dialog.innerHTML = `
     <form>
-      <p>选好页码后，在 Chrome 中共享<strong>此标签页</strong>。</p>
+      <p>在 Chrome 中共享<strong>此标签页</strong>。中途只暂存，截完所选范围后自动下载一份 PDF。</p>
       <label>起始页 <input name="first" type="number" min="1" required></label>
       <label>结束页 <input name="last" type="number" min="1" required></label>
+      <label>每批页数 <input name="batch" type="number" min="1" placeholder="可选"> 留空连续截完</label>
       <label>文件名 <input name="name" type="text" value="复旦学位论文" maxlength="100" required></label>
       <label class="replace-progress" hidden><input name="replace" type="checkbox"> 截完第一页后替换上次的截图进度</label>
       <div class="controls">
@@ -93,6 +94,7 @@
   let latestPdf;
   let storage;
   let savedJob;
+  let memoryPages;
   action.disabled = true;
   void openProgress().then(async (backend) => {
     storage = backend;
@@ -101,6 +103,10 @@
   }).catch(() => {
     storage = undefined;
   }).finally(() => {
+    if (!storage) {
+      memoryPages = [];
+      status.textContent = "浏览器缓存不可用，仅能在本标签页续截，请勿刷新";
+    }
     action.disabled = false;
   });
 
@@ -133,7 +139,9 @@
     });
   }
 
-  function savePageProgress(job, previous, page, capture) {
+  class ProgressChanged extends Error {}
+
+  function savePageProgress(job, previous, capture) {
     return new Promise((resolve, reject) => {
       const { db, key, range } = storage;
       const transaction = db.transaction("progress", "readwrite", { durability: "strict" });
@@ -148,23 +156,57 @@
           return;
         }
         if (job.id !== current?.id) store.delete(range);
-        store.put({ page, ...capture }, [key, page]);
+        store.put({ page: job.completed, ...capture }, [key, job.completed]);
         store.put(job, [key, 0]);
       };
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(conflict
-        ? new Error("另一标签页已更新截图进度，刷新页面后可读取最新进度")
+        ? new ProgressChanged("另一标签页已更新截图进度，请刷新页面")
         : new Error("浏览器未能保存续截进度"));
     });
   }
 
+  // 正常截图和续截只写新页，整批 JPEG 只在最终合成或切换到内存时读取。
+  async function loadCaptures(job) {
+    if (memoryPages) return restoreCaptures(job, memoryPages);
+    const stored = await readProgress(true);
+    if (stored.job?.id !== job.id || stored.job.completed !== job.completed) {
+      throw new ProgressChanged("截图进度已变化，请刷新页面");
+    }
+    return restoreCaptures(job, stored.records);
+  }
+
+  async function stagePage(job, capture) {
+    const replacing = savedJob?.id !== job.id;
+    if (!memoryPages) {
+      try {
+        await savePageProgress(job, savedJob, capture);
+      } catch (error) {
+        if (error instanceof ProgressChanged) throw error;
+        // 写入失败时先取回已提交的前缀，避免丢页或导出残缺文件。
+        memoryPages = replacing ? [] : await loadCaptures(savedJob);
+      }
+    }
+    if (memoryPages) {
+      if (replacing) memoryPages = [];
+      memoryPages.push({ page: job.completed, ...capture });
+    }
+    if (replacing && latestPdf) {
+      URL.revokeObjectURL(latestPdf.url);
+      latestPdf = undefined;
+      previewLink.removeAttribute("href");
+    }
+    savedJob = job;
+  }
+
   function updateResumeButton() {
+    previewLink.hidden = saveButton.hidden = !!controller || !latestPdf;
     resumeButton.hidden = !savedJob || !!controller ||
       (savedJob.completed === savedJob.last && latestPdf?.jobId === savedJob.id);
     if (!savedJob) return;
     resumeButton.textContent = savedJob.completed < savedJob.last
       ? `继续上次截图（第 ${savedJob.completed + 1} 页）`
-      : "打开上次导出";
+      : "下载完整 PDF";
   }
 
   function restoreCaptures(job, records) {
@@ -176,23 +218,13 @@
     return records;
   }
 
-  resumeButton.addEventListener("click", async () => {
+  resumeButton.addEventListener("click", () => {
     if (!savedJob || controller || action.disabled) return;
     if (savedJob.completed < savedJob.last) {
-      void saveRange(savedJob.first, savedJob.last, savedJob.name, savedJob.id);
+      void saveRange(savedJob);
       return;
     }
-    resumeButton.disabled = action.disabled = true;
-    try {
-      const { job, records } = await readProgress(true);
-      if (job?.id !== savedJob.id || job.completed !== job.last) throw new Error("请刷新页面以读取最新保存进度");
-      offerPdf(restoreCaptures(job, records), job);
-      status.textContent = "已从浏览器缓存恢复 PDF";
-    } catch (error) {
-      status.textContent = error?.message || "无法读取上次导出";
-    } finally {
-      resumeButton.disabled = action.disabled = false;
-    }
+    void exportCompleted(savedJob);
   });
 
   saveButton.addEventListener("click", async () => {
@@ -254,7 +286,7 @@
 
   action.addEventListener("click", () => {
     if (controller) {
-      status.textContent = "正在停止…";
+      status.textContent = "正在暂停…";
       controller.abort();
       return;
     }
@@ -277,7 +309,11 @@
       .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").trim().replace(/\.pdf$/i, "");
     if (savedJob && !replaceInput.checked) return;
     dialog.close();
-    void saveRange(firstInput.valueAsNumber, lastInput.valueAsNumber, name || "复旦学位论文");
+    const first = firstInput.valueAsNumber;
+    void saveRange({
+      id: crypto.randomUUID(), first, last: lastInput.valueAsNumber, completed: first - 1,
+      name: name || "复旦学位论文", batchSize: form.elements.namedItem("batch").valueAsNumber || 0,
+    });
   });
 
   function viewport() {
@@ -469,24 +505,36 @@
     return new Blob(parts, { type: "application/pdf" });
   }
 
-  function offerPdf(captures, { first, last, name, id }) {
-    const blob = buildImagePdf(captures);
-    const url = URL.createObjectURL(blob);
-    const completed = first + captures.length - 1;
-    const partial = completed < last;
-    if (latestPdf) URL.revokeObjectURL(latestPdf.url);
-    latestPdf = { blob, url, jobId: id, filename: `${name} - 第${first}-${completed}页${partial ? "（部分）" : ""}.pdf` };
-    previewLink.href = url;
-    previewLink.hidden = saveButton.hidden = false;
-    updateResumeButton();
-    return completed;
+  async function exportCompleted(job) {
+    if (job.completed !== job.last || controller || action.disabled) return;
+    action.disabled = resumeButton.disabled = true;
+    status.textContent = `正在合成第 ${job.first}–${job.last} 页…`;
+    try {
+      const captures = await loadCaptures(job);
+      const blob = buildImagePdf(captures);
+      const url = URL.createObjectURL(blob);
+      latestPdf = { blob, url, jobId: job.id, filename: `${job.name} - 第${job.first}-${job.last}页.pdf` };
+      previewLink.href = url;
+      downloadWithFeedback(latestPdf);
+    } catch (error) {
+      status.textContent = error?.message || "合成失败，请点「下载完整 PDF」重试";
+      if (memoryPages) status.textContent += "。仅本标签页暂存，请勿刷新";
+    } finally {
+      action.disabled = resumeButton.disabled = false;
+      updateResumeButton();
+    }
   }
 
-  async function saveRange(first, last, name, resumeId) {
+  async function saveRange(job) {
+    const { first, last, batchSize } = job;
+    const startPage = job.completed + 1;
+    const batchEnd = batchSize ? Math.min(last, job.completed + batchSize) : last;
+    if (last > pages.length) {
+      status.textContent = "阅读器页数不足，请刷新后继续";
+      return;
+    }
     const attempt = new AbortController();
     controller = attempt;
-    const job = resumeId ? { ...savedJob } : { id: crypto.randomUUID(), first, last, name, completed: first - 1 };
-    const startPage = job.completed + 1;
     const oldScroll = reader.scrollTop;
     const scrollSpace = document.createElement("div");
     scrollSpace.style.cssText = "height:100vh;pointer-events:none;visibility:hidden";
@@ -499,12 +547,9 @@
     const video = document.createElement("video");
     video.muted = true;
     let stream;
-    let captures = [];
     let failure = "";
     status.textContent = "请选择此标签页";
-    action.textContent = "停止并保存已完成页";
-    saveButton.disabled = true;
-    previewLink.hidden = true;
+    action.textContent = "暂停并暂存";
     updateResumeButton();
 
     try {
@@ -530,29 +575,20 @@
       const readFrame = makeFrameReader(video, markers, attempt.signal);
       await readFrame();
 
-      if (resumeId) {
-        const stored = await readProgress(true);
-        if (stored.job?.id !== resumeId || stored.job.completed !== job.completed || job.last > pages.length) {
-          throw new Error("保存进度已变化，请刷新阅读器后继续");
-        }
-        captures = restoreCaptures(stored.job, stored.records);
-      }
-
-      for (let number = startPage; number <= last; number++) {
+      for (let number = startPage; number <= batchEnd; number++) {
         attempt.signal.throwIfAborted();
         const progress = `正在截图第 ${number} 页（${number - first + 1}/${last - first + 1}）`;
-        status.textContent = progress;
+        status.textContent = progress + (memoryPages ? " · 仅本标签页暂存，请勿刷新" : "");
         const capture = await captureStablePage(number, video, readFrame, attempt.signal, progress);
         attempt.signal.throwIfAborted();
-        captures.push(capture);
-        job.completed = number;
-        if (storage) {
-          await savePageProgress(job, savedJob, number, capture);
-          savedJob = { ...job };
-        }
+        await stagePage({ ...job, completed: number }, capture);
       }
     } catch (error) {
-      if (attempt.signal.aborted) failure = "已停止";
+      if (error instanceof ProgressChanged) {
+        status.textContent = error.message;
+        return;
+      }
+      if (attempt.signal.aborted) failure = "已暂停";
       else if (!stream && error.name === "NotAllowedError") failure = "已取消标签页共享";
       else failure = error?.message || "截图失败";
     } finally {
@@ -562,33 +598,18 @@
       scrollSpace.remove();
       reader.scrollTo({ top: oldScroll, behavior: "instant" });
       action.textContent = "截图保存 PDF";
-      saveButton.disabled = false;
-      previewLink.hidden = !latestPdf;
       controller = undefined;
       updateResumeButton();
     }
 
-    if (job.completed < startPage) {
-      status.textContent = `${failure}。第 ${startPage} 页尚未完成，可${resumeId ? "继续上次截图" : "重新截图"}`;
-      if (latestPdf) status.textContent += "。可另存上次 PDF";
+    if (savedJob?.id !== job.id) {
+      status.textContent = `${failure}。第 ${first} 页尚未完成，请重新截图`;
+    } else if (savedJob.completed === last && !attempt.signal.aborted) {
+      await exportCompleted(savedJob);
       return;
+    } else {
+      status.textContent = (failure ? failure + "。" : "") + `已暂存第 ${first}–${savedJob.completed} 页`;
     }
-    try {
-      const completed = offerPdf(captures, job);
-      status.textContent = completed < last
-        ? `已生成第 ${first}–${completed} 页。${failure}，下一页 ${completed + 1}`
-        : `已生成第 ${first}–${completed} 页。可另存或打开 PDF`;
-      if (savedJob?.id !== job.id || savedJob.completed < completed) {
-        status.textContent += "。部分或全部截图未写入续截缓存，请先另存 PDF";
-      }
-    } catch {
-      status.textContent = "未能生成 PDF，请缩小页码范围后重试";
-      return;
-    }
-    try {
-      requestBrowserDownload(latestPdf);
-    } catch {
-      status.textContent += "。请点「另存 PDF」保存到磁盘";
-    }
+    if (memoryPages && !latestPdf) status.textContent += "。仅本标签页暂存，请勿刷新";
   }
 })();
