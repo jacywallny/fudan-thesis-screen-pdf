@@ -64,6 +64,19 @@ function setup() {
   };
 }
 
+async function cachedPages(page) {
+  return page.evaluate(() => new Promise((resolve, reject) => {
+    const req = indexedDB.open("fudan-thesis-screen-pdf");
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const tx = req.result.transaction("progress");
+      const keys = tx.objectStore("progress").getAllKeys();
+      tx.oncomplete = () => { req.result.close(); resolve(keys.result.map(([, n]) => n)); };
+      tx.onabort = () => reject(tx.error);
+    };
+  }));
+}
+
 async function fixture(t, fid = "test", context) {
   if (!context) {
     context = await browser.newContext();
@@ -108,6 +121,7 @@ async function fixture(t, fid = "test", context) {
     assert.match(Buffer.concat(pdf).toString("latin1"), /\/Count 5 /);
     assert.equal(files.length, 1);
     assert.equal(await page.evaluate(() => window.pdfCount), 1);
+    await page.waitForSelector(".save-pdf:visible");
     assert.equal(await resume.isVisible(), false);
     return file;
   }
@@ -127,12 +141,19 @@ test("three batches across refresh produce one complete PDF", async t => {
   const file = await finish();
   if (process.env.TEST_PDF) await file.saveAs(process.env.TEST_PDF);
   assert.equal(await page.evaluate(() => window.reads), 1);
-  await open();
-  assert.equal(await resume.textContent(), "下载完整 PDF");
-  assert.equal(files.length, 1);
-  await resume.click();
-  await page.waitForSelector(".save-pdf:visible");
+  assert.deepEqual(await cachedPages(page), []);
+  const preview = await page.evaluate(async () => {
+    const url = document.querySelector("#fd-screen-pdf a").href;
+    return (await (await fetch(url)).blob()).size;
+  });
+  assert.equal(preview, (await (await file.createReadStream()).toArray()).reduce((n, buf) => n + buf.length, 0));
+  await page.evaluate(() => { window.showSaveFilePicker = undefined; });
+  await page.click(".save-pdf");
   if (files.length === 1) await page.waitForEvent("download");
+  assert.equal(files.length, 2);
+  await open();
+  assert.equal(await resume.isVisible(), false);
+  assert.equal(await page.isVisible(".save-pdf"), false);
   assert.equal(files.length, 2);
 });
 
@@ -151,22 +172,31 @@ for (const reason of ["pause", "disconnect", "layout error"]) {
   });
 }
 
+async function failNextWrite(page) {
+  await page.evaluate(() => {
+    const transaction = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (store, mode, ...rest) {
+      if (mode === "readwrite") {
+        IDBDatabase.prototype.transaction = transaction;
+        throw new DOMException("full", "QuotaExceededError");
+      }
+      return transaction.call(this, store, mode, ...rest);
+    };
+  });
+}
+
 test("failed persistent write preserves prefix in this tab", async t => {
   const { page, start, resume, paused, finish, status } = await fixture(t);
   await start("2");
   await paused(4);
-  await page.evaluate(() => {
-    const transaction = IDBDatabase.prototype.transaction;
-    IDBDatabase.prototype.transaction = function (store, mode, ...rest) {
-      if (mode === "readwrite") throw new DOMException("full", "QuotaExceededError");
-      return transaction.call(this, store, mode, ...rest);
-    };
-  });
+  await failNextWrite(page);
   await resume.click();
   await paused(6);
   assert.match(await status.textContent(), /请勿刷新/);
+  assert.deepEqual(await cachedPages(page), [0, 2, 3]);
   await resume.click();
   await finish();
+  assert.deepEqual(await cachedPages(page), []);
 });
 
 test("without a document identifier, resume in memory", async t => {
@@ -224,4 +254,62 @@ test("missing cached page blocks export", async t => {
   await status.filter({ hasText: "缓存页码不完整" }).waitFor();
   assert.equal(files.length, 0);
   assert.equal(await page.evaluate(() => window.pdfCount), 0);
+  assert.deepEqual(await cachedPages(page), [0, 2, 4, 5, 6]);
+});
+
+test("cleanup leaves another document's partial job intact", async t => {
+  const a = await fixture(t);
+  await a.start("2");
+  await a.paused(4);
+  const b = await fixture(t, "second", a.page.context());
+  await b.start();
+  await b.finish();
+  assert.deepEqual(await cachedPages(a.page), [0, 2, 3]);
+  await a.open();
+  await a.paused(4);
+});
+
+test("a memory-only continuation cannot clear a newer checkpoint from another tab", async t => {
+  const a = await fixture(t);
+  await a.start("2");
+  await a.paused(4);
+  await failNextWrite(a.page);
+  await a.resume.click();
+  await a.paused(6);
+  const b = await fixture(t, "test", a.page.context());
+  await b.resume.click();
+  await b.paused(6);
+  await a.resume.click();
+  await a.finish();
+  assert.match(await a.status.textContent(), /未清理其他进度/);
+  assert.deepEqual(await cachedPages(b.page), [0, 2, 3, 4, 5]);
+});
+
+test("cleanup failure leaves the exported PDF usable and reports the error", async t => {
+  const { page, start, status, finish } = await fixture(t);
+  await page.evaluate(() => {
+    const create = URL.createObjectURL;
+    URL.createObjectURL = blob => {
+      const url = create(blob);
+      IDBObjectStore.prototype.delete = function () { if (arguments[0] instanceof IDBKeyRange) this.transaction.abort(); };
+      return url;
+    };
+  });
+  await start();
+  await finish();
+  assert.match(await status.textContent(), /暂存清理失败/);
+  assert.deepEqual(await cachedPages(page), [0, 2, 3, 4, 5, 6]);
+});
+
+test("failed PDF creation keeps every page for retry", async t => {
+  const { page, start, finish, resume, status, open, files } = await fixture(t);
+  await page.evaluate(() => { URL.createObjectURL = () => { throw new Error("URL failure"); }; });
+  await start();
+  await status.filter({ hasText: "URL failure" }).waitFor();
+  assert.equal(files.length, 0);
+  assert.deepEqual(await cachedPages(page), [0, 2, 3, 4, 5, 6]);
+  await open();
+  await resume.click();
+  await finish();
+  assert.deepEqual(await cachedPages(page), []);
 });

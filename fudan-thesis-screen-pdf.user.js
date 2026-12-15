@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         复旦论文阅读器 · 截图保存 PDF
 // @namespace    local.fudan.thesis.screen-pdf
-// @version      1.3.0
+// @version      1.3.1
 // @description  用 Chrome 当前标签页逐页截图，保留水印，支持分批暂存和续截，截完后一次下载 PDF。
 // @match        https://drm.fudan.edu.cn/read/pdfindex*
 // @match        https://webvpn.fudan.edu.cn/https/*/pdfindex*
@@ -94,11 +94,12 @@
   let latestPdf;
   let storage;
   let savedJob;
+  let persistedJob;
   let memoryPages;
   action.disabled = true;
   void openProgress().then(async (backend) => {
     storage = backend;
-    if (storage) savedJob = (await readProgress()).job;
+    if (storage) persistedJob = savedJob = (await readProgress()).job;
     updateResumeButton();
   }).catch(() => {
     storage = undefined;
@@ -141,7 +142,8 @@
 
   class ProgressChanged extends Error {}
 
-  function savePageProgress(job, previous, capture) {
+  // 写入和清理都在同一笔事务内核对任务及页码，避免覆盖另一标签页的新进度。
+  function changeProgress(previous, change) {
     return new Promise((resolve, reject) => {
       const { db, key, range } = storage;
       const transaction = db.transaction("progress", "readwrite", { durability: "strict" });
@@ -155,14 +157,12 @@
           transaction.abort();
           return;
         }
-        if (job.id !== current?.id) store.delete(range);
-        store.put({ page: job.completed, ...capture }, [key, job.completed]);
-        store.put(job, [key, 0]);
+        change(store, key, range);
       };
       transaction.oncomplete = () => resolve();
       transaction.onabort = () => reject(conflict
         ? new ProgressChanged("另一标签页已更新截图进度，请刷新页面")
-        : new Error("浏览器未能保存续截进度"));
+        : new Error("浏览器未能更新续截进度"));
     });
   }
 
@@ -180,7 +180,12 @@
     const replacing = savedJob?.id !== job.id;
     if (!memoryPages) {
       try {
-        await savePageProgress(job, savedJob, capture);
+        await changeProgress(savedJob, (store, key, range) => {
+          if (replacing) store.delete(range);
+          store.put({ page: job.completed, ...capture }, [key, job.completed]);
+          store.put(job, [key, 0]);
+        });
+        persistedJob = job;
       } catch (error) {
         if (error instanceof ProgressChanged) throw error;
         // 写入失败时先取回已提交的前缀，避免丢页或导出残缺文件。
@@ -197,6 +202,19 @@
       previewLink.removeAttribute("href");
     }
     savedJob = job;
+  }
+
+  async function clearCompleted(job) {
+    savedJob = undefined;
+    if (memoryPages) memoryPages = [];
+    // 转入内存后，磁盘可能只有前几页，也可能仍是另一个任务。
+    if (persistedJob?.id !== job.id) return;
+    await changeProgress(persistedJob, (store, key, range) => {
+      store.delete(range);
+      store.delete([key, 0]);
+    });
+    persistedJob = undefined;
+    memoryPages = undefined;
   }
 
   function updateResumeButton() {
@@ -516,6 +534,15 @@
       latestPdf = { blob, url, jobId: job.id, filename: `${job.name} - 第${job.first}-${job.last}页.pdf` };
       previewLink.href = url;
       downloadWithFeedback(latestPdf);
+      try {
+        await clearCompleted(job);
+        status.textContent += "。已清除本次暂存，刷新前请确认文件已保存";
+      } catch (error) {
+        if (!memoryPages && !(error instanceof ProgressChanged)) savedJob = persistedJob;
+        status.textContent += error instanceof ProgressChanged
+          ? "。缓存已变化，未清理其他进度"
+          : "。暂存清理失败，请先保存 PDF";
+      }
     } catch (error) {
       status.textContent = error?.message || "合成失败，请点「下载完整 PDF」重试";
       if (memoryPages) status.textContent += "。仅本标签页暂存，请勿刷新";
