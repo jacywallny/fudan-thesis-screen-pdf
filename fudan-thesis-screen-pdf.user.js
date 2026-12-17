@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         复旦论文阅读器 · 截图保存 PDF
 // @namespace    local.fudan.thesis.screen-pdf
-// @version      1.3.1
+// @version      1.3.2
 // @description  用 Chrome 当前标签页逐页截图，保留水印，支持分批暂存和续截，截完后一次下载 PDF。
 // @match        https://drm.fudan.edu.cn/read/pdfindex*
 // @match        https://webvpn.fudan.edu.cn/https/*/pdfindex*
@@ -425,11 +425,12 @@
     const paper = document.createElement("canvas");
     const drawing = paper.getContext("2d", { alpha: false });
     let copied = 0;
+    let corrections = 0;
 
     do {
       const { scale, rect, view } = await readFrame(image);
       if (!image.isConnected || !image.complete || !image.naturalWidth || !rect.width || !rect.height) {
-        throw new PageLayoutChanged();
+        throw new PageLayoutChanged("正文图片正在重新加载");
       }
       const width = Math.round(rect.width * scale.x);
       const height = Math.round(rect.height * scale.y);
@@ -440,15 +441,26 @@
         paper.width = width;
         paper.height = height;
       } else if (paper.width !== width || paper.height !== height) {
-        throw new PageLayoutChanged();
+        throw new PageLayoutChanged(`截图尺寸变化（${paper.width}×${paper.height} → ${width}×${height}）`);
       }
       const left = Math.round(rect.left * scale.x);
       const top = Math.round(rect.top * scale.y);
-      const firstVisible = Math.max(0, Math.ceil(view.top * scale.y) - top);
-      const endVisible = Math.min(height, Math.floor(view.bottom * scale.y) - top);
+      // 裁切和可见区使用同一像素边界，避免贴顶时因 ceil/round 相差一行。
+      const firstVisible = Math.max(0, Math.round(view.top * scale.y) - top);
+      const endVisible = Math.min(height, Math.round(view.bottom * scale.y) - top);
       if (firstVisible > copied || endVisible <= copied) {
-        throw new PageLayoutChanged();
+        // 图片加载可能移动页框，按实际正文位置重新对齐尚未复制的行。
+        if (corrections++ < 2) {
+          scrollToImage(image, copied / scale.y - (copied ? 28 : 0));
+          await delay(150);
+          continue;
+        }
+        const reason = firstVisible > copied
+          ? `滚动越过了正文 ${firstVisible - copied} 像素`
+          : `滚动后未显示新内容（已截 ${copied}/${height} 行）`;
+        throw new PageLayoutChanged(reason);
       }
+      corrections = 0;
       const count = endVisible - copied;
       drawing.drawImage(video, left, top + copied, width, count, 0, copied, width, count);
       copied = endVisible;
@@ -464,12 +476,12 @@
     for (let retry = 0; ; retry++) {
       try {
         const page = reader.getElementsByClassName("fwr_page_box")[number - 1];
-        if (!page) throw new PageLayoutChanged();
+        if (!page) throw new PageLayoutChanged("未找到阅读器页框");
         return await capturePage(page, video, readFrame, signal);
       } catch (error) {
         if (!(error instanceof PageLayoutChanged)) throw error;
-        if (retry === 3) throw new Error("页面排版持续变化，请等缩放和滚动稳定后重试");
-        status.textContent = `${progress} · 正在适配新窗口尺寸`;
+        if (retry === 3) throw new Error(`${error.message}，请尝试整页显示后重试`);
+        status.textContent = `${progress} · ${error.message}，正在重试`;
         await delay(250);
       }
     }
