@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         复旦论文阅读器 · 截图保存 PDF
 // @namespace    local.fudan.thesis.screen-pdf
-// @version      1.4.0
+// @version      1.4.4
 // @description  用 Chrome 当前标签页逐页截图，保留水印，支持分批暂存和续截，截完后一次下载 PDF。
 // @match        https://drm.fudan.edu.cn/read/pdfindex*
 // @match        https://webvpn.fudan.edu.cn/https/*/pdfindex*
@@ -26,6 +26,7 @@
     <button type="button" class="clear-pdf" hidden>已保存，清除暂存</button>
     <button type="button" class="save-pdf" hidden>另存 PDF</button>
     <a target="_blank" rel="noopener" hidden>打开 PDF</a>
+    <button type="button" class="whole-page" title="只补拍下一页。必要时暂时缩小，补拍后恢复原缩放" hidden>整页补截</button>
     <button type="button" class="resume-pdf" hidden>继续上次截图</button>
     <button type="button" class="capture-pdf">截图保存 PDF</button>
   `;
@@ -43,6 +44,8 @@
         <option value="0.94" selected>高清 94%</option>
         <option value="0.98">超清 98%</option>
       </select></label>
+      <label><input type="checkbox" name="hideCursor" checked> 截图时隐藏阅读区鼠标</label>
+      <label><input type="checkbox" name="autoWhole" checked> 拼接反复失败时自动整页补截，可能降低该页分辨率</label>
       <label class="stream-option"><input type="checkbox" name="stream"> 大文件模式，截完点「分段写入 PDF」选择保存位置</label>
       <label class="replace-progress" hidden><input name="replace" type="checkbox"> 截完第一页后替换上次的截图进度</label>
       <div class="controls">
@@ -52,6 +55,7 @@
     </form>
   `;
   GM_addStyle(`
+    #jspPane.fd-screen-pdf-hide-cursor, #jspPane.fd-screen-pdf-hide-cursor * { cursor: none !important; }
     #fd-screen-pdf {
       position: fixed; top: 5px; right: 12px; z-index: 2147483600;
       display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 24px);
@@ -93,6 +97,7 @@
   const previewLink = toolbar.querySelector("a");
   const saveButton = toolbar.querySelector(".save-pdf");
   const clearButton = toolbar.querySelector(".clear-pdf");
+  const wholePageButton = toolbar.querySelector(".whole-page");
   const resumeButton = toolbar.querySelector(".resume-pdf");
   const action = toolbar.querySelector(".capture-pdf");
   const form = dialog.querySelector("form");
@@ -262,7 +267,9 @@
     clearButton.hidden = !!controller || !latestPdf || savedJob?.id !== latestPdf.jobId;
     resumeButton.hidden = !savedJob || !!controller ||
       (savedJob.completed === savedJob.last && latestPdf?.jobId === savedJob.id);
+    wholePageButton.hidden = !!controller || !savedJob || savedJob.completed >= savedJob.last;
     if (!savedJob) return;
+    wholePageButton.textContent = `整页补截（第 ${savedJob.completed + 1} 页）`;
     resumeButton.textContent = savedJob.completed < savedJob.last
       ? `继续上次截图（第 ${savedJob.completed + 1} 页）`
       : savedJob.stream && window.showSaveFilePicker ? "分段写入 PDF" : "下载完整 PDF";
@@ -287,8 +294,13 @@
     else void exportCompleted(savedJob);
   });
 
+  wholePageButton.addEventListener("click", () => {
+    if (!savedJob || savedJob.completed >= savedJob.last || controller || action.disabled) return;
+    void saveRange(savedJob, true);
+  });
+
   function lockExport(locked) {
-    action.disabled = saveButton.disabled = resumeButton.disabled = clearButton.disabled = locked;
+    action.disabled = saveButton.disabled = resumeButton.disabled = clearButton.disabled = wholePageButton.disabled = locked;
   }
 
   async function acknowledge(job) {
@@ -409,6 +421,8 @@
       id: crypto.randomUUID(), first, last: lastInput.valueAsNumber, completed: first - 1,
       name: name || "复旦学位论文", batchSize: form.elements.namedItem("batch").valueAsNumber || 0,
       quality: Number(form.elements.namedItem("quality").value), stream: streamInput.checked, bytes: 0,
+      autoWhole: form.elements.namedItem("autoWhole").checked,
+      hideCursor: form.elements.namedItem("hideCursor").checked,
     });
   });
 
@@ -497,7 +511,26 @@
   }
 
   class PageLayoutChanged extends Error {}
+  class SeamMismatch extends PageLayoutChanged {}
   class ImageTimeout extends Error {}
+  class PageDoesNotFit extends Error {}
+
+  async function withCaptureDeadline(work, signal, ms, message) {
+    signal.throwIfAborted();
+    let timer;
+    let onAbort;
+    const stop = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), ms);
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([work(), stop]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
 
   // 只读取缩略采样，避免将整张高清画布复制到 JS 内存。
   function samplePixels(source, x, y, width, height, cols, rows) {
@@ -525,7 +558,8 @@
     const y = copied - rows - 2;
     const before = samplePixels(paper, 0, y, paper.width, rows, 160, 8);
     const after = samplePixels(video, left, top + y, paper.width, rows, 160, 8);
-    if (difference(before, after) > 12) throw new PageLayoutChanged("拼接处画面不一致");
+    const error = difference(before, after);
+    if (error > 12) throw new SeamMismatch(`拼接处画面不一致（第 ${copied} 行，差异 ${error.toFixed(1)}/12）`);
   }
 
   function inspectPage(paper, previous) {
@@ -539,61 +573,135 @@
     return { thumb, warning };
   }
 
-  async function capturePage(page, video, readFrame, signal, job) {
+  async function capturePage(page, video, readFrame, signal, job, layoutAttempt, report, wholePage = false) {
     const image = await waitForImage(page, signal);
+    // DOM 图片已加载时，标签页的最新一帧可能还在绘制滚动前的区域。
+    await delay(100);
     const paper = document.createElement("canvas");
-    const drawing = paper.getContext("2d", { alpha: false });
-    let copied = 0;
-    let corrections = 0;
+    try {
+      const drawing = paper.getContext("2d", { alpha: false });
+      let copied = 0;
+      let corrections = 0;
+      let seamRetries = 0;
+      // 同一接缝反复失败时，改变每段末尾及重叠宽度，让接缝落到其他行。
+      const bottomMargin = [0, 0.12, 0.22, 0.07][layoutAttempt];
+      const overlapRatio = [0.12, 0.24, 0.38, 0.48][layoutAttempt];
 
-    do {
-      const { scale, rect, view } = await readFrame(image);
-      if (!image.isConnected || !image.complete || !image.naturalWidth || !rect.width || !rect.height) {
-        throw new PageLayoutChanged("正文图片正在重新加载");
-      }
-      const width = Math.round(rect.width * scale.x);
-      const height = Math.round(rect.height * scale.y);
-      if (rect.left < view.left - 1 || rect.right > view.right + 1) {
-        throw new Error("正文两侧未完整显示。请将阅读器缩放改为「适合宽度」");
-      }
-      if (!copied) {
-        paper.width = width;
-        paper.height = height;
-      } else if (paper.width !== width || paper.height !== height) {
-        throw new PageLayoutChanged(`截图尺寸变化（${paper.width}×${paper.height} → ${width}×${height}）`);
-      }
-      const left = Math.round(rect.left * scale.x);
-      const top = Math.round(rect.top * scale.y);
-      // 裁切和可见区使用同一像素边界，避免贴顶时因 ceil/round 相差一行。
-      const firstVisible = Math.max(0, Math.round(view.top * scale.y) - top);
-      const endVisible = Math.min(height, Math.round(view.bottom * scale.y) - top);
-      if (firstVisible > copied || endVisible <= copied ||
-          (copied && copied - firstVisible < Math.min(copied, 10))) {
-        // 图片加载可能移动页框，按实际正文位置重新对齐尚未复制的行。
-        if (corrections++ < 2) {
-          scrollToImage(image, copied / scale.y - (copied ? 28 : 0));
-          await delay(150);
-          continue;
+      do {
+        const { scale, rect, view } = await readFrame(image);
+        signal.throwIfAborted();
+        if (!image.isConnected || !image.complete || !image.naturalWidth || !rect.width || !rect.height) {
+          throw new PageLayoutChanged("正文图片正在重新加载");
         }
-        const reason = firstVisible > copied
-          ? `滚动越过了正文 ${firstVisible - copied} 像素`
-          : endVisible <= copied ? `滚动后未显示新内容（已截 ${copied}/${height} 行）` : "两段截图重叠不足";
-        throw new PageLayoutChanged(reason);
-      }
-      corrections = 0;
-      if (copied) checkSeam(paper, video, left, top, copied, copied - firstVisible);
-      const count = endVisible - copied;
-      drawing.drawImage(video, left, top + copied, width, count, 0, copied, width, count);
-      copied = endVisible;
-      if (copied < height) scrollToImage(image, copied / scale.y - 28);
-    } while (copied < paper.height);
+        const width = Math.round(rect.width * scale.x);
+        const height = Math.round(rect.height * scale.y);
+        const left = Math.round(rect.left * scale.x);
+        const top = Math.round(rect.top * scale.y);
+        const viewHeight = view.bottom - view.top;
+        const overlap = Math.min(viewHeight * 0.5, Math.max(36, viewHeight * overlapRatio));
+        // 裁切和可见区使用同一像素边界，避免贴顶时因 ceil/round 相差一行。
+        const firstVisible = Math.max(0, Math.round(view.top * scale.y) - top);
+        const endVisible = Math.min(height, Math.round(view.bottom * scale.y) - top);
+        if (wholePage) {
+          const sidesVisible = left >= Math.round(view.left * scale.x) &&
+            left + width <= Math.round(view.right * scale.x);
+          if (sidesVisible && !firstVisible && endVisible === height) {
+            // 直接使用这一帧的整页，任何尺寸不完整的画面都不进入暂存。
+            paper.width = width;
+            paper.height = height;
+            drawing.drawImage(video, left, top, width, height, 0, 0, width, height);
+            break;
+          }
+          if (corrections++ === 0 && sidesVisible && height <= Math.round(viewHeight * scale.y)) {
+            scrollToImage(image, 6);
+            await delay(150);
+            continue;
+          }
+          throw new PageDoesNotFit();
+        }
+        if (rect.left < view.left - 1 || rect.right > view.right + 1) {
+          throw new Error("正文两侧未完整显示。请将阅读器缩放改为「适合宽度」或更小的百分比");
+        }
+        if (!copied) {
+          paper.width = width;
+          paper.height = height;
+        } else if (paper.width !== width || paper.height !== height) {
+          throw new PageLayoutChanged(`截图尺寸变化（${paper.width}×${paper.height} → ${width}×${height}）`);
+        }
+        const end = endVisible === height ? height : endVisible - Math.floor(viewHeight * scale.y * bottomMargin);
+        if (firstVisible > copied || end <= copied ||
+            (copied && copied - firstVisible < Math.min(copied, 10))) {
+          // 图片加载可能移动页框，按实际正文位置重新对齐尚未复制的行。
+          if (corrections++ < 2) {
+            scrollToImage(image, copied / scale.y - (copied ? overlap : 0));
+            await delay(150);
+            continue;
+          }
+          const reason = firstVisible > copied
+            ? `滚动越过了正文 ${firstVisible - copied} 像素`
+            : end <= copied ? `滚动后未显示新内容（已截 ${copied}/${height} 行）` : "两段截图重叠不足";
+          throw new PageLayoutChanged(reason);
+        }
+        if (copied) {
+          try {
+            checkSeam(paper, video, left, top, copied, copied - firstVisible);
+          } catch (error) {
+            if (!(error instanceof SeamMismatch) || seamRetries++ >= 2) throw error;
+            // 保留已通过检查的行。下次 readFrame 会发出新的颜色标记。
+            report(error.message + "，等待同一位置的新画面");
+            continue;
+          }
+        }
+        corrections = seamRetries = 0;
+        const count = end - copied;
+        drawing.drawImage(video, left, top + copied, width, count, 0, copied, width, count);
+        copied = end;
+        if (copied < height) scrollToImage(image, copied / scale.y - overlap);
+      } while (copied < paper.height);
 
-    const inspection = inspectPage(paper, job.thumb);
-    const { width, height } = paper;
-    const jpeg = await new Promise((resolve) => paper.toBlob(resolve, "image/jpeg", job.quality ?? 0.94));
-    paper.width = paper.height = 0;
-    if (!jpeg) throw new Error("无法生成本页截图");
-    return { jpeg, width, height, ...inspection };
+      const inspection = inspectPage(paper, job.thumb);
+      const { width, height } = paper;
+      const jpeg = await withCaptureDeadline(
+        () => new Promise(resolve => paper.toBlob(resolve, "image/jpeg", job.quality ?? 0.94)),
+        signal, 15000, "生成本页 JPEG 超时，请继续截图重试");
+      if (!jpeg) throw new Error("无法生成本页截图");
+      return { jpeg, width, height, ...inspection };
+    } finally {
+      paper.width = paper.height = 0;
+    }
+  }
+
+  async function captureWholePage(number, video, readFrame, signal, report, job) {
+    const zoom = document.querySelector("#zoomSel");
+    const original = zoom?.value;
+    const choices = Array.from(zoom?.options ?? [])
+      .filter(option => !option.disabled && /^\d+\s*%$/.test(option.text.trim()) && option.value !== original)
+      .sort((a, b) => parseInt(b.text, 10) - parseInt(a.text, 10));
+    function select(value) {
+      if (!zoom?.isConnected || zoom.value === value) return;
+      zoom.value = value;
+      zoom.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    try {
+      for (const option of [undefined, ...choices]) {
+        signal.throwIfAborted();
+        if (option) select(option.value);
+        report(option ? `尝试 ${option.text.trim()} 整页取景` : "检查当前缩放能否显示整页");
+        const page = reader.getElementsByClassName("fwr_page_box")[number - 1];
+        if (!page) throw new PageLayoutChanged("未找到阅读器页框");
+        try {
+          const capture = await capturePage(page, video, readFrame, signal, job, 0, report, true);
+          // 与常规模式一样复查可疑的空白页及重复页。
+          return capture.warning
+            ? await capturePage(page, video, readFrame, signal, job, 0, report, true) : capture;
+        } catch (error) {
+          if (!(error instanceof PageDoesNotFit)) throw error;
+        }
+      }
+      throw new Error("当前窗口和可选缩放都无法显示整页，请扩大浏览器窗口或进一步缩小阅读器");
+    } finally {
+      select(original);
+    }
   }
 
   async function captureStablePage(number, video, readFrame, signal, report, job) {
@@ -603,7 +711,7 @@
       try {
         const page = reader.getElementsByClassName("fwr_page_box")[number - 1];
         if (!page) throw new PageLayoutChanged("未找到阅读器页框");
-        const capture = await capturePage(page, video, readFrame, signal, job);
+        const capture = await capturePage(page, video, readFrame, signal, job, retry, report);
         if (!capture.warning || rechecked || retry === 3) return capture;
         // 正文可能本来就有留白页或重复页，复查一次后保留并提示。
         rechecked = true;
@@ -612,10 +720,34 @@
       } catch (error) {
         const timeout = error instanceof ImageTimeout;
         if (!timeout && !(error instanceof PageLayoutChanged)) throw error;
-        if (retry === 3) throw new Error(error.message + (timeout
-          ? "，请检查网络并在阅读器中打开该页后继续" : "，请尝试整页显示后重试"));
-        report(error.message);
+        if (retry === 3) {
+          if (timeout) throw new Error(error.message + "，请检查网络并在阅读器中打开该页后继续");
+          if (error instanceof SeamMismatch) throw error;
+          throw new Error(error.message + "。请缩小阅读器后重试，或用「整页补截」补拍该页");
+        }
+        report(error.message + (error instanceof SeamMismatch ? "，将换个拼接位置重截本页" : ""));
         await delay(timeout ? 500 * (retry + 1) : 250);
+      }
+    }
+  }
+
+  async function captureNextPage(number, video, readFrame, signal, display, job, wholePage) {
+    if (wholePage) return {
+      ...(await captureWholePage(number, video, readFrame, signal, display.note, job)), fitted: true,
+    };
+    try {
+      return await captureStablePage(number, video, readFrame, signal, display.retry, job);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof SeamMismatch)) throw error;
+      if (job.autoWhole === false) throw new Error(error.message + "。可用「整页补截」补拍该页");
+      try {
+        const report = (message) => display.note("拼接失败，自动补截整页。" + message);
+        const capture = await captureWholePage(number, video, readFrame, signal, report, job);
+        return { ...capture, fitted: true };
+      } catch (fallbackError) {
+        signal.throwIfAborted();
+        throw new Error(`${error.message}。自动整页补截未完成，${fallbackError?.message || "请重试"}`);
       }
     }
   }
@@ -705,7 +837,11 @@
   }
 
   function reviewNote(job) {
-    return job.review?.length ? "。建议核对 " + job.review.join("、") : "";
+    if (!job.review?.length) return "";
+    const { review } = job;
+    status.title = "建议核对 " + review.join("、");
+    const shown = review.slice(-3).join("、");
+    return `。建议核对 ${shown}` + (review.length > 3 ? `（共 ${review.length} 项，悬停查看全部）` : "");
   }
 
   function clockText(ms) {
@@ -741,6 +877,7 @@
     const timer = setInterval(render, 1000);
     return {
       retry(message) { retries++; reason = message + "，正在重试"; render(); },
+      note(message) { reason = message; render(); },
       advance(next) { current = next; reason = ""; render(); },
       stop() {
         clearInterval(timer);
@@ -750,10 +887,11 @@
     };
   }
 
-  async function saveRange(job) {
+  async function saveRange(job, wholePage = false) {
     const { first, last, batchSize } = job;
     const startPage = job.completed + 1;
-    const batchEnd = batchSize ? Math.min(last, job.completed + batchSize) : last;
+    const batchEnd = wholePage ? startPage : batchSize ? Math.min(last, job.completed + batchSize) : last;
+    const hideCursor = job.hideCursor !== false;
     if (last > pages.length) {
       status.textContent = "阅读器页数不足，请刷新后继续";
       return;
@@ -773,6 +911,8 @@
     video.muted = true;
     let stream;
     let display;
+    let activePage;
+    let keepFailurePosition = false;
     let failure = "";
     status.textContent = "请选择此标签页";
     action.textContent = "暂停并暂存";
@@ -781,7 +921,10 @@
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) throw new Error("请用 Chrome 打开论文阅读器");
       stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 24 }, displaySurface: "browser" },
+        video: {
+          frameRate: { ideal: 24 }, displaySurface: "browser",
+          ...(hideCursor ? { cursor: { ideal: "never" } } : {}),
+        },
         audio: false,
         preferCurrentTab: true,
         selfBrowserSurface: "include",
@@ -794,23 +937,30 @@
         throw new Error("请选择 Chrome 标签页");
       }
       track.addEventListener("ended", () => attempt.abort());
+      // 部分浏览器不采用共享流的光标偏好。截图时也隐藏阅读区自身的光标。
+      if (hideCursor) reader.classList.add("fd-screen-pdf-hide-cursor");
       reader.append(scrollSpace);
       document.body.append(...markers);
       video.srcObject = stream;
-      await video.play();
+      await withCaptureDeadline(() => video.play(), attempt.signal, 6500,
+        "等待共享视频启动超时，请重新共享当前标签页");
       const readFrame = makeFrameReader(video, markers, attempt.signal);
       await readFrame();
 
       display = progressDisplay(startPage, job);
       for (let number = startPage; number <= batchEnd; number++) {
         attempt.signal.throwIfAborted();
-        const { thumb, warning, ...capture } = await captureStablePage(
-          number, video, readFrame, attempt.signal, display.retry, job);
+        activePage = number;
+        const { thumb, warning, fitted, ...capture } = await captureNextPage(
+          number, video, readFrame, attempt.signal, display, job, wholePage);
         attempt.signal.throwIfAborted();
+        const dimensions = `${capture.width}×${capture.height}`;
+        const notes = [fitted && `第${number}页整页补截（${dimensions}）`, warning && `第${number}页${warning}`]
+          .filter(Boolean);
         const next = {
-          ...job, completed: number, thumb, dimensions: `${capture.width}×${capture.height}`,
+          ...job, completed: number, thumb, dimensions,
           bytes: job.bytes == null ? undefined : job.bytes + capture.jpeg.size,
-          review: warning ? [...(job.review || []), `第${number}页${warning}`] : job.review,
+          review: notes.length ? [...(job.review || []), ...notes] : job.review,
         };
         await stagePage(next, capture);
         job = next;
@@ -823,26 +973,31 @@
       }
       if (attempt.signal.aborted) failure = "已暂停";
       else if (!stream && error.name === "NotAllowedError") failure = "已取消标签页共享";
-      else failure = error?.message || "截图失败";
+      else {
+        keepFailurePosition = activePage !== undefined;
+        failure = (keepFailurePosition ? `第 ${activePage} 页未完成，` : "") + (error?.message || "截图失败");
+      }
     } finally {
       display?.stop();
       stream?.getTracks().forEach((track) => track.stop());
       video.srcObject = null;
+      reader.classList.remove("fd-screen-pdf-hide-cursor");
       markers.forEach((marker) => marker.remove());
       scrollSpace.remove();
-      reader.scrollTo({ top: oldScroll, behavior: "instant" });
+      if (!keepFailurePosition) reader.scrollTo({ top: oldScroll, behavior: "instant" });
       action.textContent = "截图保存 PDF";
       controller = undefined;
       updateResumeButton();
     }
 
     if (savedJob?.id !== job.id) {
-      status.textContent = `${failure}。第 ${first} 页尚未完成，请重新截图`;
+      status.textContent = `${failure || `第 ${first} 页尚未完成`}。请重新截图`;
     } else if (savedJob.completed === last && !attempt.signal.aborted) {
       if (!job.stream || !window.showSaveFilePicker) return exportCompleted(savedJob);
       status.textContent = "截图完成，点「分段写入 PDF」选择保存位置" + reviewNote(job);
     } else {
-      status.textContent = (failure ? failure + "。" : "") + `已暂存第 ${first}–${savedJob.completed} 页` + reviewNote(job);
+      const result = wholePage && job.completed === startPage ? `已整页补截第 ${startPage} 页。` : "";
+      status.textContent = (failure ? failure + "。" : result) + `已暂存第 ${first}–${savedJob.completed} 页` + reviewNote(job);
     }
     if (memoryPages && !latestPdf) status.textContent += "。仅本标签页暂存，请勿刷新";
   }
